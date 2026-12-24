@@ -79,7 +79,12 @@ offline_out="$(ZOTERO_OMNI="$SRC" test/run.sh 2>&1)" || offline_ok=0
 echo "$offline_out"
 
 # ---- 3. live smoke test inside Zotero ---------------------------------------
+# build.sh also regenerates updates.json, which belongs to the release
+# (its hash must match the published .xpi). Never leave it changed.
+cp updates.json "$CACHE/updates.json.orig"
+trap 'cp "$CACHE/updates.json.orig" "$REPO/updates.json"' EXIT
 ./build.sh >/dev/null
+cp "$CACHE/updates.json.orig" updates.json
 XPI="$(ls build/*.xpi | head -1)"
 
 PROFILE="$(mktemp -d "$CACHE/profile.XXXXXX")"
