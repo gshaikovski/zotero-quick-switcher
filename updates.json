@@ -3,9 +3,9 @@
 		"quick-switcher@zotero-search.app": {
 			"updates": [
 				{
-					"version": "1.0.1",
-					"update_link": "https://github.com/gshaikovski/zotero-quick-switcher/releases/download/v1.0.1/zotero-quick-switcher-1.0.1.xpi",
-					"update_hash": "sha256:9a645d7b9f75d20d8055bfad6c93ab89cb920fceee80d7666b559dcdc21320ea",
+					"version": "1.0.2",
+					"update_link": "https://github.com/gshaikovski/zotero-quick-switcher/releases/download/v1.0.2/zotero-quick-switcher-1.0.2.xpi",
+					"update_hash": "sha256:1ebcecb77a1c230e714224872b6d06812779da0e9c11aeb655bfab21a42196b3",
 					"applications": {
 						"zotero": {
 							"strict_min_version": "7.0",
