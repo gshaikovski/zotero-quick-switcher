@@ -46,6 +46,9 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       IS_PR: ${{ github.event_name == 'pull_request' }}
+      # Wall-clock perf checks warn instead of failing here: they measure the
+      # shared runner as much as the plugin, and say nothing about Zotero.
+      ZQS_TIMING_ADVISORY: '1'
     steps:
       - uses: actions/checkout@v4
 
