@@ -64,8 +64,22 @@ var ZQS_Engine = {
 	/** Longest query we will process; longer is truncated. */
 	CAP_QUERY: 512,
 
-	/** Entries scanned between yields to the event loop. */
+	/** Most entries scanned between yields to the event loop. */
 	CHUNK: 8000,
+	/**
+	 * Also yield once a slice has run this long, checked every 1024 entries.
+	 * A fixed entry count alone does not bound the time: when the JIT bails
+	 * out mid-scan (seen in V8 as repeated OSR deopts), one 8000-entry chunk
+	 * took 25-75 ms instead of ~2 ms. The clock bounds it whatever the JIT does.
+	 */
+	SLICE_MS: 8,
+
+	/** True when the scan at index i should hand control back to the UI. */
+	_sliceDue(i, sliceStart) {
+		if (i === 0) return false;
+		if (i % this.CHUNK === 0) return true;
+		return (i & 1023) === 0 && (Date.now() - sliceStart) >= this.SLICE_MS;
+	},
 
 	/** Field weights. Title dominates; the rest is supporting evidence. */
 	WEIGHTS: {
@@ -368,11 +382,13 @@ var ZQS_Engine = {
 		const entries = [];
 		this._truncated = false;
 
+		let sliceStart = Date.now();
 		for (let i = 0; i < rows.length; i++) {
 			// Yield periodically. Without this a 500k-row build blocks the UI
 			// for seconds; with it, no single stretch exceeds a few ms.
-			if ((i & (this.CHUNK - 1)) === 0 && i > 0) {
+			if (this._sliceDue(i, sliceStart)) {
 				await new Promise(r => this._win.setTimeout(r, 0));
+				sliceStart = Date.now();
 				if (gen !== this._buildGen) return this._entries;
 			}
 
@@ -742,12 +758,14 @@ var ZQS_Engine = {
 		// token. That covers the overwhelming majority of real queries at a
 		// fraction of the cost of scanning the library.
 		let usedWordIndex = false;
+		let sliceStart = Date.now();
 		const candidates = this._candidates(tokens);
 		if (candidates) {
 			usedWordIndex = true;
 			for (let i = 0; i < candidates.length; i++) {
-				if ((i & (this.CHUNK - 1)) === 0 && i > 0) {
+				if (this._sliceDue(i, sliceStart)) {
 					await new Promise(r => this._win.setTimeout(r, 0));
+					sliceStart = Date.now();
 					if (isCurrent && !isCurrent()) {
 						return { results: [], total: 0, truncated: false, abandoned: true };
 					}
@@ -763,8 +781,9 @@ var ZQS_Engine = {
 			const already = new Set(top.map(r => r.entry.id));
 			const n = entries.length;
 			for (let i = 0; i < n; i++) {
-				if ((i & (this.CHUNK - 1)) === 0 && i > 0) {
+				if (this._sliceDue(i, sliceStart)) {
 					await new Promise(r => this._win.setTimeout(r, 0));
+					sliceStart = Date.now();
 					if (isCurrent && !isCurrent()) {
 						return { results: [], total: 0, truncated: false, abandoned: true };
 					}

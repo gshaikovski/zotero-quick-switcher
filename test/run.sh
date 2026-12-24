@@ -9,6 +9,7 @@ for f in rank-harness overlay-harness fixes-harness review2-harness lifecycle-ha
 	out="$(node --expose-gc "$f.js" 2>&1)"
 	if line="$(printf '%s' "$out" | grep -E '^[0-9]+/[0-9]+ passed')"; then
 		echo "$line"
+		printf '%s\n' "$out" | grep '^WARN' | sed 's/^/    /' || true
 		if printf '%s' "$out" | grep -q '^FAIL'; then
 			fail=1
 			printf '%s\n' "$out" | grep -A3 '^FAIL' | sed 's/^/    /'

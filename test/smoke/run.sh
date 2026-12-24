@@ -135,7 +135,7 @@ smoke_ok=0
 	echo "**Offline suite** (sql-harness against Zotero $VERSION's schema): $([[ $offline_ok == 1 ]] && echo passed || echo FAILED)"
 	echo
 	echo '```'
-	echo "$offline_out" | grep -E 'passed|FAIL|ERROR|SKIP' | head -40
+	echo "$offline_out" | grep -E 'passed|FAIL|WARN|ERROR|SKIP' | head -40
 	echo '```'
 	echo
 	if [[ -s "$SMOKE_JSON" ]]; then
