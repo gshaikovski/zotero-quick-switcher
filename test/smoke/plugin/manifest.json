@@ -1,0 +1,14 @@
+{
+	"manifest_version": 2,
+	"name": "Quick Switcher smoke test",
+	"version": "1.0.0",
+	"description": "Test-only. Drives the Quick Switcher inside a real Zotero, writes a report, and quits Zotero. Never ship this.",
+	"applications": {
+		"zotero": {
+			"id": "zqs-smoke@zotero-search.app",
+			"update_url": "https://127.0.0.1/none.json",
+			"strict_min_version": "7.0",
+			"strict_max_version": "999.*"
+		}
+	}
+}

@@ -1,0 +1,244 @@
+# Weekly: test the plugin against the latest Zotero release. If Zotero has
+# moved to a new major version, raise strict_max_version. If the plugin no
+# longer works, have Claude fix it. Either way, open a PR — never a release.
+#
+# Also runs on pull requests (test only, no PR/fix) so changes are checked
+# against the real Zotero before merge.
+#
+# Setup (once):
+#   - Secret ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN (`claude setup-token`)
+#     for the fix step. Without one, a failing check opens a draft PR instead.
+#   - Settings → Actions → General → "Allow GitHub Actions to create and
+#     approve pull requests".
+
+name: Zotero compatibility
+
+on:
+  schedule:
+    - cron: '17 6 * * 1' # Mondays 06:17 UTC
+  workflow_dispatch:
+    inputs:
+      zotero_version:
+        description: 'Zotero version to test (blank = latest release)'
+        required: false
+  pull_request:
+    paths:
+      - bootstrap.js
+      - prefs.js
+      - manifest.json
+      - 'src/**'
+      - 'skin/**'
+      - 'test/**'
+      - .github/workflows/zotero-compat.yml
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: zotero-compat-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  compat:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      IS_PR: ${{ github.event_name == 'pull_request' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set paths
+        run: echo "ZQS_CACHE=$RUNNER_TEMP/zqs" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install Zotero's runtime dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb sqlite3 libdbus-glib-1-2 libgtk-3-0t64 libasound2t64 libx11-xcb1 >/dev/null
+
+      - name: Work out what to test
+        id: plan
+        env:
+          REQUESTED: ${{ inputs.zotero_version }}
+        run: |
+          set -euo pipefail
+          VERSION="${REQUESTED:-$(curl -fsSL 'https://www.zotero.org/download/client/version?channel=release' | jq -r '."linux-x86_64"')}"
+          MAJOR="${VERSION%%.*}"
+          CEILING="$(jq -r '.applications.zotero.strict_max_version' manifest.json)"
+          CEILING_MAJOR="${CEILING%%.*}"
+          BRANCH="zotero-compat/${VERSION}"
+          SKIP=false
+          if [[ "$IS_PR" != true ]] && git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null; then
+            echo "::notice::Branch $BRANCH already exists (an earlier run opened a PR for Zotero $VERSION); nothing to do."
+            SKIP=true
+          fi
+          BUMP=false
+          [[ "$MAJOR" -gt "$CEILING_MAJOR" ]] && BUMP=true
+          echo "Zotero $VERSION; manifest allows up to $CEILING; bump=$BUMP skip=$SKIP"
+          {
+            echo "version=$VERSION"; echo "major=$MAJOR"; echo "ceiling=$CEILING"
+            echo "branch=$BRANCH"; echo "bump=$BUMP"; echo "skip=$SKIP"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Raise strict_max_version to ${{ steps.plan.outputs.major }}.*
+        if: steps.plan.outputs.skip != 'true' && steps.plan.outputs.bump == 'true'
+        run: |
+          sed -i -E 's/("strict_max_version"[[:space:]]*:[[:space:]]*")[^"]*"/\1${{ steps.plan.outputs.major }}.*"/' manifest.json
+          git diff manifest.json
+
+      - name: Test against Zotero ${{ steps.plan.outputs.version }}
+        id: test
+        if: steps.plan.outputs.skip != 'true'
+        continue-on-error: true
+        run: test/smoke/run.sh "${{ steps.plan.outputs.version }}"
+
+      - name: Check for Claude credentials
+        id: creds
+        if: steps.test.outcome == 'failure' && env.IS_PR != 'true'
+        env:
+          A: ${{ secrets.ANTHROPIC_API_KEY }}
+          B: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: echo "present=$([[ -n "$A$B" ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+      - name: Save the failing report
+        if: steps.test.outcome == 'failure'
+        run: cp "$ZQS_CACHE/report.md" "$ZQS_CACHE/report-before.md"
+
+      - name: Ask Claude to restore compatibility
+        id: claude
+        if: steps.creds.outputs.present == 'true'
+        continue-on-error: true
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          claude_args: >-
+            --model claude-opus-5-5
+            --max-turns 150
+            --allowedTools Bash,Read,Edit,Write,Glob,Grep
+          prompt: |
+            You are fixing the Zotero Quick Switcher plugin (this repository) so it works on
+            Zotero ${{ steps.plan.outputs.version }}. It was working on Zotero ${{ steps.plan.outputs.ceiling }}.
+            ${{ steps.plan.outputs.bump == 'true' && format('strict_max_version in manifest.json has already been raised to {0}.*; keep that change.', steps.plan.outputs.major) || '' }}
+
+            The check that failed is `test/smoke/run.sh ${{ steps.plan.outputs.version }}`. It runs the
+            offline suite (test/run.sh) with sql-harness pointed at the new Zotero's database schema,
+            then starts the real Zotero under xvfb with the plugin and a test-only companion plugin
+            (test/smoke/plugin) that presses Accel+O, searches, presses Enter, and reports.
+
+            What you have:
+            - The failing report: ${{ env.ZQS_CACHE }}/report-before.md
+            - Zotero's debug log from that run: ${{ env.ZQS_CACHE }}/zotero.log (big; grep it for
+              quick-switcher, zqs, Error, Exception)
+            - The new Zotero's unpacked source: ${{ env.ZQS_CACHE }}/zotero-${{ steps.plan.outputs.version }}/source
+              (chrome/content/zotero/xpcom/ for internals, resource/schema/userdata.sql for the DB schema)
+            - To compare with the last version that worked, download and unpack it:
+              https://www.zotero.org/download/client/version?channel=release lists current versions;
+              old builds are at https://download.zotero.org/client/release/<VERSION>/Zotero-<VERSION>_linux-x86_64.tar.xz
+              (the source is app/omni.ja inside, a zip). Diffing the two is usually the fastest way to the cause.
+            - README.md, STATUS.md, AUDIT.md and the comments in src/ explain the design decisions.
+
+            Do this:
+            1. Find the root cause from the log and the Zotero source. Don't guess.
+            2. Make the smallest change to the plugin (bootstrap.js, src/, skin/, prefs.js, manifest.json)
+               that restores compatibility. If older Zotero versions down to strict_min_version would break
+               with your change, branch on the Zotero version rather than dropping support.
+            3. Only change tests where they encode an assumption about Zotero that is now false, and say
+               so explicitly. Never weaken a check just to make it pass.
+            4. Re-run `test/smoke/run.sh ${{ steps.plan.outputs.version }}` until it passes (it takes a minute or two).
+            5. Do not bump the plugin's own "version", run release.sh, commit, push or open a PR; the
+               workflow does that.
+            6. Write ${{ env.ZQS_CACHE }}/claude-summary.md for the PR description: what broke in Zotero
+               (cite the Zotero source file/line), what you changed and why, and anything a reviewer
+               should check by hand. If you could not fix it, say what you found and where you got stuck.
+
+      - name: Re-test after Claude's changes
+        id: retest
+        if: steps.claude.outcome == 'success'
+        continue-on-error: true
+        run: test/smoke/run.sh "${{ steps.plan.outputs.version }}"
+
+      - name: Open a pull request
+        if: steps.plan.outputs.skip != 'true' && env.IS_PR != 'true'
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+          BRANCH: ${{ steps.plan.outputs.branch }}
+          BUMP: ${{ steps.plan.outputs.bump }}
+          TEST: ${{ steps.test.outcome }}
+          CLAUDE: ${{ steps.claude.outcome }}
+          RETEST: ${{ steps.retest.outcome }}
+        run: |
+          set -euo pipefail
+          rm -rf build
+          if [[ "$TEST" == success && "$BUMP" != true ]]; then
+            echo "Works on Zotero $VERSION and no manifest change needed. Nothing to do."
+            exit 0
+          fi
+
+          if [[ "$TEST" == success || "$RETEST" == success ]]; then
+            PASSING=true
+          else
+            PASSING=false
+          fi
+
+          BODY="$ZQS_CACHE/pr-body.md"
+          {
+            if [[ "$TEST" == success ]]; then
+              echo "Zotero $VERSION is out. The plugin works on it unchanged; this only raises \`strict_max_version\` so Zotero stops disabling it."
+            elif [[ "$PASSING" == true ]]; then
+              echo "Zotero $VERSION is out and the plugin broke on it. Claude found the cause and fixed it; the check below passes against the real Zotero $VERSION."
+            else
+              echo "⚠️ Zotero $VERSION is out and the plugin **does not work on it**. This draft PR needs a human."
+              [[ "$CLAUDE" == skipped ]] && echo && echo "No Claude credentials were set (ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN), so no fix was attempted."
+              [[ "$CLAUDE" == failure ]] && echo && echo "Claude's fix attempt errored out; see the workflow log."
+              [[ "$CLAUDE" == success ]] && echo && echo "Claude attempted a fix, but the check still fails."
+            fi
+            echo
+            if [[ -s "$ZQS_CACHE/claude-summary.md" ]]; then
+              echo "## What Claude found"; echo; cat "$ZQS_CACHE/claude-summary.md"; echo
+            fi
+            echo "## Check results"; echo
+            cat "$ZQS_CACHE/report.md"; echo
+            if [[ "$TEST" != success && -s "$ZQS_CACHE/report-before.md" && "$PASSING" == true ]]; then
+              echo "<details><summary>Before the fix</summary>"; echo; cat "$ZQS_CACHE/report-before.md"; echo; echo "</details>"; echo
+            fi
+            echo "After merging, release with \`./release.sh X.Y.Z\`."
+            echo
+            echo "Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          } > "$BODY"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+          git add -A
+          if git diff --cached --quiet; then
+            git commit --allow-empty -q -m "Zotero $VERSION: plugin fails the compatibility check"
+          elif [[ "$TEST" == success ]]; then
+            git commit -q -m "Support Zotero $VERSION"
+          else
+            git commit -q -m "Restore compatibility with Zotero $VERSION"
+          fi
+          git push -q origin "$BRANCH"
+
+          ARGS=(--base "${{ github.event.repository.default_branch }}" --head "$BRANCH" --body-file "$BODY")
+          if [[ "$PASSING" == true ]]; then
+            gh pr create "${ARGS[@]}" --title "Support Zotero $VERSION"
+          else
+            gh pr create "${ARGS[@]}" --draft --title "Zotero $VERSION breaks the plugin (needs attention)"
+          fi
+
+      - name: Summary
+        if: always() && steps.plan.outputs.skip != 'true'
+        run: '[[ -f "$ZQS_CACHE/report.md" ]] && cat "$ZQS_CACHE/report.md" >> "$GITHUB_STEP_SUMMARY" || true'
+
+      - name: Fail the run if the plugin still doesn't work
+        if: steps.plan.outputs.skip != 'true' && steps.test.outcome == 'failure' && steps.retest.outcome != 'success'
+        run: |
+          echo "::error::Quick Switcher does not work on Zotero ${{ steps.plan.outputs.version }}"
+          exit 1

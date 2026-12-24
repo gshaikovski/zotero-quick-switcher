@@ -211,6 +211,32 @@ prints how to finish or undo.
 
 `make build` and `make test` run `./build.sh` and `test/run.sh`.
 
+## Zotero compatibility check
+
+`manifest.json` caps the supported Zotero version (`strict_max_version`), so every new major
+Zotero release disables the plugin until the cap is raised. `.github/workflows/zotero-compat.yml`
+deals with that every Monday:
+
+1. Looks up the latest Zotero release, and raises the cap if it is a new major version.
+2. Runs `test/smoke/run.sh`: the offline suite with `sql-harness` against that Zotero's own DB
+   schema, then the real Zotero (Linux, under xvfb) with the plugin and a test-only companion
+   plugin (`test/smoke/plugin`) that presses Accel+O, searches, presses Enter, and reports.
+3. If that fails, Claude (via `anthropics/claude-code-action`) works out why from Zotero's log and
+   source, fixes the plugin, and the workflow re-runs the check itself.
+4. Opens a PR: "Support Zotero N" when it passes, or a **draft** PR marked as needing attention
+   when it still fails. It never releases; merge, then `make release`.
+
+It also runs on pull requests (test only). Run it by hand from the Actions tab, optionally for a
+specific Zotero version. Locally, against your installed Zotero (uses a throwaway profile):
+
+```sh
+ZOTERO_BIN=/Applications/Zotero.app/Contents/MacOS/zotero test/smoke/run.sh
+```
+
+One-time setup: add an `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` (`claude setup-token`)
+repository secret, and enable Settings → Actions → General → "Allow GitHub Actions to create and
+approve pull requests".
+
 ## Troubleshooting
 
 Plugin hook errors are swallowed by Zotero and never surface in the UI, so a failure looks like
@@ -235,6 +261,9 @@ src/opener.js           item -> attachment -> tab, incl. already-open switching
 src/overlay.js          the overlay UI, hotkey capture, keyboard navigation
 skin/quickSwitcher.css  theme-aware styling via Zotero's CSS variables
 build.sh                packages the .xpi
+test/run.sh             offline test suite (node, no Zotero needed)
+test/smoke/             live check inside a real Zotero (run.sh + test-only companion plugin)
+.github/workflows/      weekly Zotero compatibility check
 ```
 
 ## Status
