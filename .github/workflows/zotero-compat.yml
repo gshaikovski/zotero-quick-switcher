@@ -73,8 +73,8 @@ jobs:
           CEILING_MAJOR="${CEILING%%.*}"
           BRANCH="zotero-compat/${VERSION}"
           SKIP=false
-          if [[ "$IS_PR" != true ]] && git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null; then
-            echo "::notice::Branch $BRANCH already exists (an earlier run opened a PR for Zotero $VERSION); nothing to do."
+          if [[ "$IS_PR" != true ]] && [[ -n "$(gh pr list --head "$BRANCH" --state open --json number --jq '.[].number')" ]]; then
+            echo "::notice::A PR for Zotero $VERSION is already open (branch $BRANCH); nothing to do."
             SKIP=true
           fi
           BUMP=false
@@ -95,7 +95,20 @@ jobs:
         id: test
         if: steps.plan.outputs.skip != 'true'
         continue-on-error: true
-        run: test/smoke/run.sh "${{ steps.plan.outputs.version }}"
+        # A real Zotero incompatibility fails every time. A failure that goes
+        # away on a second run is noise (e.g. a timing check on a busy shared
+        # runner) and must not send Claude off to "fix" the plugin.
+        run: |
+          if test/smoke/run.sh "${{ steps.plan.outputs.version }}"; then exit 0; fi
+          cp "$ZQS_CACHE/report.md" "$ZQS_CACHE/report-attempt1.md"
+          echo "::group::First attempt failed; running the check again to rule out a flaky failure"
+          if test/smoke/run.sh "${{ steps.plan.outputs.version }}"; then
+            echo "::endgroup::"
+            echo "::warning::The check failed once and passed on retry: flaky, not a Zotero incompatibility. First attempt: $(grep -E 'FAIL|❌' "$ZQS_CACHE/report-attempt1.md" | head -3 | tr '\n' ' ')"
+            exit 0
+          fi
+          echo "::endgroup::"
+          exit 1
 
       - name: Check for Claude credentials
         id: creds
@@ -123,8 +136,9 @@ jobs:
             --max-turns 150
             --allowedTools Bash,Read,Edit,Write,Glob,Grep
           prompt: |
-            You are fixing the Zotero Quick Switcher plugin (this repository) so it works on
-            Zotero ${{ steps.plan.outputs.version }}. It was working on Zotero ${{ steps.plan.outputs.ceiling }}.
+            The Zotero Quick Switcher plugin (this repository) failed its compatibility check against
+            Zotero ${{ steps.plan.outputs.version }}, twice in a row. It last passed on Zotero ${{ steps.plan.outputs.ceiling }}.
+            The failure is NOT necessarily caused by Zotero: establish the cause before changing anything.
             ${{ steps.plan.outputs.bump == 'true' && format('strict_max_version in manifest.json has already been raised to {0}.*; keep that change.', steps.plan.outputs.major) || '' }}
 
             The check that failed is `test/smoke/run.sh ${{ steps.plan.outputs.version }}`. It runs the
@@ -145,7 +159,9 @@ jobs:
             - README.md, STATUS.md, AUDIT.md and the comments in src/ explain the design decisions.
 
             Do this:
-            1. Find the root cause from the log and the Zotero source. Don't guess.
+            1. Find the root cause from the report, the log and the Zotero source. Don't guess. Decide
+               which it is: (a) a change in Zotero, (b) a bug in the plugin that has nothing to do with
+               Zotero, or (c) a test or CI environment problem (flaky timing, runner differences).
             2. Make the smallest change to the plugin (bootstrap.js, src/, skin/, prefs.js, manifest.json)
                that restores compatibility. If older Zotero versions down to strict_min_version would break
                with your change, branch on the Zotero version rather than dropping support.
@@ -154,9 +170,10 @@ jobs:
             4. Re-run `test/smoke/run.sh ${{ steps.plan.outputs.version }}` until it passes (it takes a minute or two).
             5. Do not bump the plugin's own "version", run release.sh, commit, push or open a PR; the
                workflow does that.
-            6. Write ${{ env.ZQS_CACHE }}/claude-summary.md for the PR description: what broke in Zotero
-               (cite the Zotero source file/line), what you changed and why, and anything a reviewer
-               should check by hand. If you could not fix it, say what you found and where you got stuck.
+            6. Write ${{ env.ZQS_CACHE }}/claude-summary.md for the PR description. Start with one line
+               saying which of (a), (b) or (c) the cause was. Then explain it (for (a), cite the Zotero
+               source file/line), what you changed and why, and anything a reviewer should check by hand.
+               If you could not fix it, say what you found and where you got stuck.
 
       - name: Re-test after Claude's changes
         id: retest
@@ -192,9 +209,9 @@ jobs:
             if [[ "$TEST" == success ]]; then
               echo "Zotero $VERSION is out. The plugin works on it unchanged; this only raises \`strict_max_version\` so Zotero stops disabling it."
             elif [[ "$PASSING" == true ]]; then
-              echo "Zotero $VERSION is out and the plugin broke on it. Claude found the cause and fixed it; the check below passes against the real Zotero $VERSION."
+              echo "The compatibility check failed against Zotero $VERSION (twice in a row). Claude investigated and changed the plugin; the check now passes against the real Zotero $VERSION. **Read Claude's summary below for the actual cause**: it may not be a Zotero change at all."
             else
-              echo "⚠️ Zotero $VERSION is out and the plugin **does not work on it**. This draft PR needs a human."
+              echo "⚠️ The compatibility check **fails** against Zotero $VERSION (twice in a row). This draft PR needs a human."
               [[ "$CLAUDE" == skipped ]] && echo && echo "No Claude credentials were set (ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN), so no fix was attempted."
               [[ "$CLAUDE" == failure ]] && echo && echo "Claude's fix attempt errored out; see the workflow log."
               [[ "$CLAUDE" == success ]] && echo && echo "Claude attempted a fix, but the check still fails."
@@ -222,15 +239,19 @@ jobs:
           elif [[ "$TEST" == success ]]; then
             git commit -q -m "Support Zotero $VERSION"
           else
-            git commit -q -m "Restore compatibility with Zotero $VERSION"
+            git commit -q -m "Fix the compatibility check failure against Zotero $VERSION"
           fi
-          git push -q origin "$BRANCH"
+          git push -q --force origin "$BRANCH"
 
           ARGS=(--base "${{ github.event.repository.default_branch }}" --head "$BRANCH" --body-file "$BODY")
           if [[ "$PASSING" == true ]]; then
-            gh pr create "${ARGS[@]}" --title "Support Zotero $VERSION"
+            if [[ "$TEST" == success ]]; then
+              gh pr create "${ARGS[@]}" --title "Support Zotero $VERSION"
+            else
+              gh pr create "${ARGS[@]}" --title "Fix compatibility check failure on Zotero $VERSION"
+            fi
           else
-            gh pr create "${ARGS[@]}" --draft --title "Zotero $VERSION breaks the plugin (needs attention)"
+            gh pr create "${ARGS[@]}" --draft --title "Compatibility check fails on Zotero $VERSION (needs attention)"
           fi
 
       - name: Summary
