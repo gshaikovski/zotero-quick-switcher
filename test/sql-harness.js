@@ -14,6 +14,7 @@ const os = require('os');
 const path = require('path');
 const vm = require('vm');
 const { execFileSync } = require('child_process');
+const { DatabaseSync } = require('node:sqlite');
 
 let pass = 0, total = 0;
 const check = (name, cond, detail = '') => {
@@ -130,12 +131,17 @@ function makeDB() {
 			if (op !== 'select' && op !== 'pragma') {
 				return undefined;   // exactly what Zotero does
 			}
-			let bound = sql;
-			for (const p of (params || [])) {
-				bound = bound.replace('?', typeof p === 'number' ? String(p) : `'${p}'`);
+			// node:sqlite rather than the sqlite3 CLI's -json output: real
+			// parameter binding like Zotero's, and values come back exactly.
+			// (Older CLIs mangle control characters in JSON, e.g. the char(31)
+			// surname separator came back as a literal "u001f" on Ubuntu 24.04.)
+			const conn = new DatabaseSync(db, { readOnly: true });
+			try {
+				return conn.prepare(sql).all(...(params || [])).map(r => ({ ...r }));
 			}
-			const out = execFileSync('sqlite3', ['-json', db], { input: bound, encoding: 'utf8' }).trim();
-			return out ? JSON.parse(out) : [];
+			finally {
+				conn.close();
+			}
 		},
 	};
 }
